@@ -5,24 +5,30 @@
  * Railway, Fly.io). It keeps a WhatsApp Web session alive per company and
  * exposes a tiny HTTP API that B2BKAR calls to show the QR and send messages.
  *
- * Start:  BRIDGE_TOKEN=your-long-secret node server.js
+ * Start:  BRIDGE_TOKEN=your-long-secret node index.js
  */
 import express from "express";
 import QRCode from "qrcode";
-import * as baileysPackage from "@whiskeysockets/baileys";
-import { Boom } from "@hapi/boom";
-import fs from "node:fs";
-import path from "node:path";
-
-// Unpack Baileys for Node ESM compatibility
-const baileys = baileysPackage.default || baileysPackage;
-const makeWASocket = typeof baileys === "function" ? baileys : (baileys.default || baileysPackage.makeWASocket);
-const {
+import {
+  default as baileysDefault,
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
   Browsers,
-} = baileysPackage;
+} from "@whiskeysockets/baileys";
+import { Boom } from "@hapi/boom";
+import fs from "node:fs";
+import path from "node:path";
+
+// Support both native ESM and CommonJS-wrapped Baileys exports.
+const makeWASocket = typeof baileysDefault === "function"
+  ? baileysDefault
+  : typeof baileysDefault?.default === "function"
+    ? baileysDefault.default
+    : baileysDefault?.makeWASocket;
+if (typeof makeWASocket !== "function") {
+  throw new Error("Baileys socket export is unavailable. Check the installed package version.");
+}
 
 const PORT = process.env.PORT || 8081;
 const TOKEN = process.env.BRIDGE_TOKEN;
@@ -87,6 +93,8 @@ async function startSession(rawId) {
   const { version } = await fetchLatestBaileysVersion();
 
   const entry = existing ?? { status: "connecting", qr: null, phone: null };
+  entry.status = entry.status === "qr" ? "qr" : "connecting";
+  entry.since = Date.now();
   sessions.set(id, entry);
 
   // Desktop browser identity + no full history sync helps WhatsApp Business link reliably.
@@ -94,6 +102,7 @@ async function startSession(rawId) {
     version,
     auth: state,
     printQRInTerminal: false,
+    // WhatsApp Business rejects/hangs on the "Desktop" identity; a web browser identity links reliably.
     browser: Browsers.ubuntu("Chrome"),
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
@@ -119,6 +128,8 @@ async function startSession(rawId) {
     if (u.connection === "open") {
       entry.status = "connected";
       entry.qr = null;
+      entry.failures = 0;
+      entry.since = Date.now();
       entry.phone = sock.user?.id?.split(":")[0] ?? null;
     }
     if (u.connection) console.log(`[${id}] connection=${u.connection}`);
@@ -137,7 +148,10 @@ async function startSession(rawId) {
         startSession(id).catch((e) => console.error(`[${id}] restart failed`, e));
       } else {
         entry.status = entry.status === "connected" ? "connecting" : "disconnected";
-        setTimeout(() => startSession(id).catch(() => {}), 3000);
+        // Exponential backoff (3s → 5 min) so a flaky network never causes a reconnect storm.
+        entry.failures = (entry.failures || 0) + 1;
+        const wait = Math.min(300_000, 3000 * 2 ** Math.min(entry.failures - 1, 7));
+        setTimeout(() => startSession(id).catch(() => {}), wait);
       }
     }
   });
@@ -192,6 +206,8 @@ app.post("/session/start", async (req, res, next) => {
   try {
     const id = safeId(req.body?.sessionId);
     const current = sessions.get(id);
+    // Not linked yet: wipe any half-finished keys so each QR is a clean handshake.
+    // Keep sessions that are finishing a scan or already have saved login keys.
     const credsFile = path.join(DATA_DIR, id, "creds.json");
     let registered = false;
     try {
@@ -215,6 +231,7 @@ app.post("/session/pair", async (req, res, next) => {
     const id = safeId(req.body?.sessionId);
     const current = sessions.get(id);
     if (current?.status === "connected") return res.json({ code: null, status: "connected" });
+    // Fresh, clean session for phone-code pairing: stale keys from a failed QR scan cause "wrong code".
     await resetSession(id);
     const e = await startSession(id);
     if (!e.sock) return res.status(503).json({ error: "Link service is starting, try again" });
@@ -241,6 +258,7 @@ app.post("/session/logout", async (req, res, next) => {
   try {
     const id = safeId(req.body?.sessionId);
     const e = sessions.get(id);
+    // Detach listeners first: the logout "close" event must not wipe or restart a fresh QR session.
     try {
       e?.sock?.ev.removeAllListeners("connection.update");
       e?.sock?.ev.removeAllListeners("creds.update");
@@ -309,5 +327,91 @@ app.use((err, _req, res, _next) => {
   res.status(err.status || 500).json({ error: err.message || "Bridge error" });
 });
 
+/* ---------- Self-healing watchdog ---------- */
+const STUCK_MS = 90_000;
+const heal = { lastRun: null, actions: [] };
+
+function hasSavedLogin(id) {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(DATA_DIR, id, "creds.json"), "utf8"));
+    return c?.registered === true || !!c?.me;
+  } catch {
+    return false;
+  }
+}
+
+function logHeal(id, action) {
+  console.log(`[watchdog] ${id}: ${action}`);
+  heal.actions.unshift({ id, action, at: new Date().toISOString() });
+  heal.actions.length = Math.min(heal.actions.length, 50);
+}
+
+async function restartKeepingLogin(id, why) {
+  const e = sessions.get(id);
+  try {
+    e?.sock?.ev.removeAllListeners("connection.update");
+    e?.sock?.end(undefined);
+  } catch {
+    /* ignore */
+  }
+  if (e) e.sock = null;
+  logHeal(id, why);
+  await startSession(id).catch((err) => logHeal(id, `restart failed: ${err.message}`));
+}
+
+async function watchdog() {
+  heal.lastRun = new Date().toISOString();
+  for (const [id, e] of sessions) {
+    const age = Date.now() - (e.since || 0);
+    const wsOpen = e.sock?.ws?.isOpen ?? e.sock?.ws?.readyState === 1;
+    if (e.status === "connected" && (!e.sock || wsOpen === false)) {
+      await restartKeepingLogin(id, "connected socket was dead — reconnected");
+    } else if (e.status === "connecting" && age > STUCK_MS) {
+      await restartKeepingLogin(id, "stuck while connecting — restarted");
+    } else if (e.status === "qr" && age > 5 * 60_000 && !hasSavedLogin(id)) {
+      // Nobody scanned for 5 minutes: drop the idle QR session to free memory.
+      try { e.sock?.ev.removeAllListeners("connection.update"); e.sock?.end(undefined); } catch { /* ignore */ }
+      sessions.delete(id);
+      logHeal(id, "idle QR expired — cleared");
+    } else if (e.status === "disconnected" && !e.sock && hasSavedLogin(id) && age > 60_000) {
+      await restartKeepingLogin(id, "saved login found — reconnected");
+    }
+  }
+}
+
+// On boot, bring back every linked account so sending works without anyone opening the site.
+function restoreSaved() {
+  for (const id of fs.readdirSync(DATA_DIR)) {
+    if (hasSavedLogin(id) && !sessions.has(id)) {
+      logHeal(id, "restored after restart");
+      startSession(id).catch(() => {});
+    }
+  }
+}
+
+setInterval(() => watchdog().catch((e) => console.error("[watchdog]", e)), 30_000);
+setTimeout(restoreSaved, 2000);
+
+app.get("/health/details", (_req, res) => {
+  res.json({
+    ok: true,
+    uptimeSec: Math.round(process.uptime()),
+    lastWatchdogRun: heal.lastRun,
+    sessions: [...sessions].map(([id, e]) => ({ id, status: e.status, since: e.since, failures: e.failures || 0 })),
+    recentActions: heal.actions.slice(0, 20),
+  });
+});
+
+app.post("/session/heal", async (req, res) => {
+  try {
+    const id = safeId(req.body?.sessionId);
+    if (!hasSavedLogin(id)) return res.json({ status: "needs_qr" });
+    await restartKeepingLogin(id, "manual self-heal");
+    const e = sessions.get(id);
+    res.json({ status: e?.status ?? "connecting", phone: e?.phone ?? null });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Heal failed" });
+  }
+});
+
 app.listen(PORT, () => console.log(`WhatsApp link service listening on :${PORT}`));
-  
