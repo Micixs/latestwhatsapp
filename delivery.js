@@ -14,20 +14,23 @@ export async function sendChecked(sock, to, content) {
   } catch {
     throw deliveryError("LOOKUP_FAILED", "Could not check the recipient on WhatsApp. No message was sent; try again later.");
   }
-  const recipient = recipients?.find((row) => row.exists && row.jid);
+  const recipient = recipients?.find((row) => row.exists && (row.jid || row.lid));
   if (!recipient) {
     throw deliveryError("RECIPIENT_NOT_ON_WHATSAPP", "Recipient is not registered on WhatsApp. Check their number.", 422);
   }
+  // Direct 1-to-1 messages must target the standard phone address (@s.whatsapp.net), never @lid.
+  const targetJid = `${digits}@s.whatsapp.net`;
   try {
-    const sent = await sock.sendMessage(recipient.jid, content);
+    const sent = await sock.sendMessage(targetJid, content);
     if (!sent?.key?.id) throw deliveryError("SEND_UNKNOWN", "Send outcome unknown. Check WhatsApp before retrying.");
     return sent;
   } catch (error) {
     if (error.code === "SEND_UNKNOWN") throw error;
     const providerCode = error?.output?.statusCode ?? error?.data?.attrs?.code ?? null;
-    console.error("[send rejection]", { providerCode, reason: String(error.message || "Unknown").slice(0, 200) });
+    const detail = error?.data ? JSON.stringify(error.data) : (error?.message || "Unknown");
+    console.error("[send rejection]", { providerCode, reason: detail.slice(0, 200) });
     if (error.message === "bad-request" || Number(providerCode) === 400) {
-      throw deliveryError("WHATSAPP_REJECTED", "WhatsApp rejected the message. Check the recipient and linked device, then try a short text. If it persists, relink WhatsApp.", 502);
+      throw deliveryError("WHATSAPP_REJECTED", `WhatsApp rejected the message (${detail.slice(0, 100)}). Check the recipient and linked device.`, 502);
     }
     throw deliveryError("SEND_UNKNOWN", "WhatsApp did not confirm this send. Check the chat before retrying to avoid duplicates.");
   }
