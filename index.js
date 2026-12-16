@@ -104,11 +104,11 @@ async function startSessionUnlocked(rawId) {
     version,
     auth: state,
     printQRInTerminal: false,
-    browser: Browsers.ubuntu("Chrome"),
+    browser: Browsers.macOS("Chrome"),
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
     getMessage: async () => undefined,
-    markOnlineOnConnect: false,
+    markOnlineOnConnect: true,
     connectTimeoutMs: 60_000,
     defaultQueryTimeoutMs: 60_000,
     keepAliveIntervalMs: 25_000,
@@ -352,6 +352,35 @@ const heal = {
   lastRun: null,
   actions: [],
 };
+
+app.get("/health/details", (_req, res) => {
+  res.json({
+    ok: true,
+    uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+    lastWatchdogRun: heal.lastRun,
+    sessions: Array.from(sessions.entries()).map(([id, s]) => ({
+      id,
+      status: s.status,
+      hasQr: !!s.qr,
+      phone: s.phone,
+      since: s.since,
+      lastClose: s.lastClose ?? null,
+    })),
+    recentActions: heal.actions,
+  });
+});
+
+app.post("/session/heal", async (req, res, next) => {
+  try {
+    const id = safeId(req.body?.sessionId);
+    if (!id) return res.status(400).json({ error: "sessionId is required" });
+    if (!hasSavedLogin(id)) return res.json({ status: "needs_qr" });
+    const e = await restartKeepingLogin(id, "manual heal requested");
+    res.json({ status: e.status, phone: e.phone });
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.use((err, _req, res, _next) => {
   console.error("Link service error:", err);
