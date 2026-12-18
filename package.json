@@ -1,6 +1,7 @@
 {
-  "name": "whatsapp-bridge",
+  "name": "b2bkar-whatsapp-bridge",
   "version": "1.0.0",
+  "private": true,
   "type": "module",
   "main": "index.js",
   "scripts": {
@@ -9,8 +10,7 @@
   "dependencies": {
     "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^6.7.24",
-    "express": "^4.21.2",
-    "pino": "^9.6.0",
+    "express": "^4.19.2",
     "qrcode": "^1.5.4"
   }
 }
